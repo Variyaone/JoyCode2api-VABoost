@@ -81,6 +81,13 @@ func NewChatSummarizer(c *joycode.Client, systemDefault string) Summarizer {
 	return &chatSummarizer{client: c, systemDefault: systemDefault}
 }
 
+// summarizerModels is the fallback chain for the summarization call. The
+// original single model (JoyAI-Code-1.5) was decommissioned upstream (6001
+// "当前模型不可用或已下线"), which silently killed every /compact and
+// context-compression call; a chain keeps the fixed-model strategy while
+// surviving the next decommission.
+var summarizerModels = []string{"JoyAI-Code-1.6", "GLM-5.3"}
+
 // chatSummarizer summarizes via the OpenAI-compatible chat endpoint, the same
 // path every non-native model request already takes.
 type chatSummarizer struct {
@@ -90,9 +97,9 @@ type chatSummarizer struct {
 
 // Summarize calls the upstream chat endpoint with a flattened transcript and
 // returns the model's summary. No tools ride along — a tool_use block in the
-// summary output would be unusable. The fixed JoyAI model keeps the call on
-// the OpenAI chat endpoint even when the conversation's model is a native
-// Claude or Responses-API model served elsewhere.
+// summary output would be unusable. A fixed JoyAI model keeps the call on the
+// OpenAI chat endpoint even when the conversation's model is a native Claude
+// or Responses-API model served elsewhere.
 func (s *chatSummarizer) Summarize(messages []MessageParam) (string, error) {
 	transcript := renderSummaryInput(messages)
 	userContent, err := json.Marshal(transcript)
@@ -104,13 +111,27 @@ func (s *chatSummarizer) Summarize(messages []MessageParam) (string, error) {
 		return "", fmt.Errorf("summarizer: encode prompt: %w", err)
 	}
 	req := &MessageRequest{
-		Model:     joycode.DefaultModel,
 		MaxTokens: summaryMaxTokens,
 		System:    systemContent,
 		Messages: []MessageParam{
 			{Role: "user", Content: userContent},
 		},
 	}
+	var lastErr error
+	for _, model := range summarizerModels {
+		req.Model = model
+		jcResp, err := s.summarizeOnce(req)
+		if err == nil {
+			return jcResp, nil
+		}
+		lastErr = err
+		slog.Warn("summarizer model failed, trying next", "model", model, "error", err)
+	}
+	return "", lastErr
+}
+
+// summarizeOnce runs one summarization attempt against a single model.
+func (s *chatSummarizer) summarizeOnce(req *MessageRequest) (string, error) {
 	body := TranslateRequest(req, "", s.systemDefault)
 	delete(body, "tools")
 	delete(body, "tool_choice")
