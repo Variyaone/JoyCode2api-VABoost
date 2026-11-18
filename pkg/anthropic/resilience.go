@@ -94,14 +94,27 @@ func stripParseErrorPrefix(body string) string {
 	return body
 }
 
-// dropToolSchemas removes the request's tool declarations (keeping tool_use /
-// tool_result history blocks intact) so a payload rejected by the gateway for
-// size can be retried. Tool-calling is degraded for this one request, which
-// is strictly better than a hard failure. Returns true when something was
-// dropped.
+// dropToolSchemas trims the request's tool declarations down to a count the
+// upstream accepts (GLM cap: 128; keep a safety margin of 8) so a payload
+// rejected for over-cap tool count can be retried WITH tool-calling still
+// available. Only when the request already fits under the cap (i.e. the error
+// came from the oversized-payload HTML-shell path, not the tools-cap path)
+// does it drop the schemas entirely. Returns true when something changed.
+//
+// History note: the first version of the tools-cap repair (0af9ca1) set
+// req.Tools = nil outright, which left the model with zero tools — it then
+// emitted tool calls as plain text and the session appeared to "lose all
+// tools". Trimming keeps the most relevant (first-listed) tools usable.
 func dropToolSchemas(req *MessageRequest) bool {
 	if len(req.Tools) == 0 {
 		return false
+	}
+	const upstreamToolCap = 128
+	const safetyMargin = 8
+	keep := upstreamToolCap - safetyMargin
+	if len(req.Tools) > keep {
+		req.Tools = req.Tools[:keep]
+		return true
 	}
 	req.Tools = nil
 	return true

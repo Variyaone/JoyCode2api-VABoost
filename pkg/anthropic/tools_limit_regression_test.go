@@ -29,18 +29,31 @@ func TestIsToolsLimitError(t *testing.T) {
 	}
 }
 
-func TestToolsLimitRepairDropsSchemas(t *testing.T) {
-	req := &MessageRequest{Tools: make([]Tool, 160)}
+func TestToolsLimitRepairTrimsToCap(t *testing.T) {
+	// Over-cap (176 tools, observed 2026-11-18 request_id=123): trim to
+	// upstreamToolCap-safetyMargin, keeping tool-calling alive. The 0af9ca1
+	// version nil'd Tools outright and the model emitted tool calls as
+	// plain text — the "session lost all tools" symptom.
+	req := &MessageRequest{Tools: make([]Tool, 176)}
 	if !isToolsLimitError(`{"error":{"message":"tools 数量超过上限 128","param":"tools"}}`) {
 		t.Fatal("precondition: error must classify")
 	}
 	if !dropToolSchemas(req) {
-		t.Fatal("dropToolSchemas must drop when tools present")
+		t.Fatal("dropToolSchemas must report a change when tools present")
+	}
+	const want = 128 - 8
+	if len(req.Tools) != want {
+		t.Fatalf("over-cap tools must trim to %d, got %d", want, len(req.Tools))
+	}
+	// Second call on an already-under-cap request (HTML-shell path):
+	// drops schemas entirely, and a third call is a no-op.
+	if !dropToolSchemas(req) {
+		t.Fatal("under-cap drop must still report a change (full drop)")
 	}
 	if req.Tools != nil {
-		t.Fatal("tools must be nil after drop")
+		t.Fatal("under-cap drop must nil the tools")
 	}
 	if dropToolSchemas(req) {
-		t.Fatal("second drop must report nothing changed")
+		t.Fatal("third drop must report nothing changed")
 	}
 }
