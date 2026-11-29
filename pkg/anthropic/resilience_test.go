@@ -375,3 +375,61 @@ func TestUnsupportedEffortFallbackRepairsOnlyTheProxyDerivedEffort(t *testing.T)
 		}
 	})
 }
+
+// TestBodyTooLargeClassifier pins the byte-cap classifier against the upstream's
+// real phrasing ({"code":"1","echo":"content length exceeded ..."}) and
+// near-miss negatives.
+func TestBodyTooLargeClassifier(t *testing.T) {
+	pos := []string{
+		`{"code":"1","echo":"content length exceeded 5242880 bytes"}`,
+		"API error 400: content length exceeded 5242880 bytes",
+	}
+	neg := []string{
+		"context length exceeded",
+		"content window exceeded",
+		"tools 数量超过上限 128",
+	}
+	for _, s := range pos {
+		if !isBodyTooLargeError(s) {
+			t.Errorf("isBodyTooLargeError(%q) = false, want true", s)
+		}
+	}
+	for _, s := range neg {
+		if isBodyTooLargeError(s) {
+			t.Errorf("isBodyTooLargeError(%q) = true, want false", s)
+		}
+	}
+}
+
+// TestShrinkForOversizedBodyReducesPayload: one round must strictly reduce the
+// request, and repeated rounds must eventually drop the tool schemas.
+func TestShrinkForOversizedBodyReducesPayload(t *testing.T) {
+	msgs := make([]MessageParam, 0, 30)
+	for i := 0; i < 30; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		msgs = append(msgs, MessageParam{Role: role, Content: json.RawMessage(fmt.Sprintf(`"message number %d with padding"`, i))})
+	}
+	req := &MessageRequest{
+		Model:    "GLM-5.4",
+		Messages: msgs,
+		Tools:    []Tool{{Name: "t1"}, {Name: "t2"}},
+	}
+	before := len(req.Messages)
+	if !shrinkForOversizedBody(req, nil) {
+		t.Fatal("shrinkForOversizedBody returned false, want a change")
+	}
+	if len(req.Messages) >= before {
+		t.Fatalf("messages not reduced: %d -> %d", before, len(req.Messages))
+	}
+	for i := 0; i < 20; i++ {
+		if !shrinkForOversizedBody(req, nil) {
+			break
+		}
+	}
+	if req.Tools != nil {
+		t.Fatalf("tools were never dropped: %v", req.Tools)
+	}
+}

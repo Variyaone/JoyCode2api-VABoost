@@ -68,6 +68,34 @@ func isToolsLimitError(body string) bool {
 			strings.Contains(strings.ToLower(body), "invalid_request_error"))
 }
 
+// isBodyTooLargeError reports whether the upstream rejected the request because
+// its serialized body exceeded the gateway's byte cap. JoyCode's gateway
+// answers {"code":"1","echo":"content length exceeded 5242880 bytes"} (5 MiB) —
+// the content itself is valid, only the body size is over, so the request can
+// be salvaged by shrinking it rather than failing the conversation.
+func isBodyTooLargeError(body string) bool {
+	return strings.Contains(strings.ToLower(body), "content length exceeded")
+}
+
+// shrinkForOversizedBody performs one round of payload reduction for a request
+// the upstream rejected for exceeding its byte cap: compress the conversation
+// first, fall back to truncation, and finally drop the tool schemas (which
+// often dominate the payload). Returns true when the request changed.
+//
+// truncateMessages keeps returning true once the conversation reaches its floor
+// (first message + notice + last four), so progress is measured by the message
+// count — a no-op round must fall through to dropping tool schemas instead of
+// looping forever on a payload that no longer shrinks.
+func shrinkForOversizedBody(req *MessageRequest, s Summarizer) bool {
+	if CompressMessages(req, s) {
+		return true
+	}
+	if before := len(req.Messages); truncateMessages(req) && len(req.Messages) < before {
+		return true
+	}
+	return dropToolSchemas(req)
+}
+
 // isHtmlShellError reports whether the upstream answered with its default HTML
 // landing page instead of JSON. The JoyCode gateway (JD's jfe-lb layer) does
 // this when it rejects a request outright — observed with very large payloads

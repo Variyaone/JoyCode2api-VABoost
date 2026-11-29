@@ -150,6 +150,15 @@ func (h *Handler) handleNonStream(w http.ResponseWriter, r *http.Request, req *M
 			}
 			resp, err = postResponses()
 		}
+		// Byte-cap repair (upstream: "content length exceeded", 5 MiB): shrink
+		// progressively then retry — identical retries can never succeed.
+		for round := 0; err != nil && isBodyTooLargeError(err.Error()) && round < maxTruncationRounds; round++ {
+			if !shrinkForOversizedBody(req, summarizer) {
+				break
+			}
+			reqLog(r).Warn("responses upstream rejected oversized body, shrinking and retrying (non-stream)", "round", round+1)
+			resp, err = postResponses()
+		}
 		if err != nil && isContextLimitError(err.Error()) {
 			truncateMessagesToFloor(req)
 			resp, err = postResponses()
@@ -271,6 +280,21 @@ func (h *Handler) handleNonStream(w http.ResponseWriter, r *http.Request, req *M
 				writeAnthropicRequestError(w, "上下文长度超出模型限制，且无法进一步压缩。请压缩对话历史或开启新对话。原始错误: "+lastErr.Error())
 				return
 			}
+			if isBodyTooLargeError(lastErr.Error()) {
+				// Byte-cap rejection (upstream: "content length exceeded").
+				// Shrink the payload (compress → truncate → drop tools) until it
+				// fits or nothing can be removed; identical retries can never
+				// succeed. Stop the attempt loop once shrinking is exhausted.
+				for round := 0; round < maxTruncationRounds && lastErr != nil && isBodyTooLargeError(lastErr.Error()); round++ {
+					if !shrinkForOversizedBody(req, summarizer) {
+						break
+					}
+					jcBody = TranslateRequest(req, store.GetAccountDefaultModel(r), systemDefault)
+					reqLog(r).Warn("upstream rejected oversized body, retrying with smaller payload (non-stream)", "attempt", attempt, "round", round+1)
+					jcResp, lastErr = client.Post(chatEndpoint, jcBody)
+				}
+				break
+			}
 			reqLog(r).Error("non-stream retry error", "attempt", attempt, "max", maxRetries, "error", lastErr)
 			if attempt < maxRetries {
 				time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
@@ -284,6 +308,10 @@ func (h *Handler) handleNonStream(w http.ResponseWriter, r *http.Request, req *M
 		errMsg := lastErr.Error()
 		if isContextLimitError(errMsg) {
 			writeAnthropicRequestError(w, "上下文长度超出模型限制。请压缩对话历史或开启新对话。原始错误: "+errMsg)
+			return
+		}
+		if isBodyTooLargeError(errMsg) {
+			writeAnthropicRequestError(w, "请求体超过上游 5MB 硬上限（content length exceeded）。已尝试自动压缩/截断仍失败，请清理对话历史或减少挂载的工具/附件后重试。原始错误: "+truncate(errMsg, 300))
 			return
 		}
 		// One-shot content repair: a rejected thinking signature is always a
@@ -477,6 +505,18 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req *Mess
 		jcBody["stream"] = true
 		resp, err = h.connectStreamWithRetry(r, jcBody, client)
 	}
+	// Byte-cap repair: the JoyCode gateway rejects bodies over 5 MiB outright
+	// ("content length exceeded"). Shrink progressively (compress → truncate →
+	// drop tools) then retry — identical retries can never succeed.
+	for round := 0; err != nil && isBodyTooLargeError(err.Error()) && round < maxTruncationRounds; round++ {
+		if !shrinkForOversizedBody(req, summarizer) {
+			break
+		}
+		reqLog(r).Warn("upstream rejected oversized body, shrinking and retrying (stream)", "round", round+1)
+		jcBody = TranslateRequest(req, store.GetAccountDefaultModel(r), systemDefault)
+		jcBody["stream"] = true
+		resp, err = h.connectStreamWithRetry(r, jcBody, client)
+	}
 	// One-shot content repair before SSE headers are committed: rejected
 	// thinking signatures and image inputs are recoverable by rewriting the
 	// history (the client has not received anything yet, so the repair is
@@ -522,6 +562,11 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req *Mess
 		if isContextLimitError(errMsg) {
 			reqLog(r).Warn("context limit exceeded (stream), cannot proceed even after progressive truncation")
 			writeStreamError(w, flusher, "上下文长度超出模型限制，已尝试自动截断但仍无法满足。请压缩对话历史或开启新对话。原始错误: "+errMsg)
+			return
+		}
+		if isBodyTooLargeError(errMsg) {
+			reqLog(r).Error("upstream rejected oversized body (stream) after shrinking", "error", truncate(errMsg, 300))
+			writeStreamError(w, flusher, "请求体超过上游 5MB 硬上限（content length exceeded）。已尝试自动压缩/截断仍失败，请清理对话历史或减少挂载的工具/附件后重试。原始错误: "+truncate(errMsg, 300))
 			return
 		}
 		if isTimeoutError(err) {
@@ -757,6 +802,18 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 		body = joycode.ChatToResponses(jcBody)
 		resp, err = client.PostStream("/api/saas/openai/v1/responses", body)
 	}
+	// Byte-cap repair (upstream: "content length exceeded", 5 MiB): shrink
+	// progressively then retry — identical retries can never succeed.
+	for round := 0; err != nil && isBodyTooLargeError(err.Error()) && round < maxTruncationRounds; round++ {
+		if !shrinkForOversizedBody(req, summarizer) {
+			break
+		}
+		reqLog(r).Warn("responses upstream rejected oversized body, shrinking and retrying (stream)", "round", round+1)
+		jcBody := TranslateRequest(req, store.GetAccountDefaultModel(r), systemDefault)
+		jcBody["stream"] = true
+		body = joycode.ChatToResponses(jcBody)
+		resp, err = client.PostStream("/api/saas/openai/v1/responses", body)
+	}
 	if err != nil && isContextLimitError(err.Error()) {
 		truncateMessagesToFloor(req)
 		jcBody := TranslateRequest(req, store.GetAccountDefaultModel(r), systemDefault)
@@ -911,6 +968,16 @@ func (h *Handler) handleNativeAnthropicStream(w http.ResponseWriter, r *http.Req
 		body = TranslateAnthropicRequest(req, store.GetAccountDefaultModel(r), systemDefault)
 		resp, err = h.connectNativeAnthropicStreamWithRetry(r, body, client)
 	}
+	// Byte-cap repair (upstream: "content length exceeded", 5 MiB): shrink
+	// progressively then retry — identical retries can never succeed.
+	for round := 0; err != nil && isBodyTooLargeError(err.Error()) && round < maxTruncationRounds; round++ {
+		if !shrinkForOversizedBody(req, summarizer) {
+			break
+		}
+		reqLog(r).Warn("native upstream rejected oversized body, shrinking and retrying (stream)", "round", round+1)
+		body = TranslateAnthropicRequest(req, store.GetAccountDefaultModel(r), systemDefault)
+		resp, err = h.connectNativeAnthropicStreamWithRetry(r, body, client)
+	}
 	// One-shot content repair while the client has only seen SSE comments:
 	// rejected thinking signatures / image inputs are recoverable by
 	// rewriting the history before any real event is emitted.
@@ -1015,6 +1082,16 @@ func (h *Handler) handleNativeAnthropicNonStream(w http.ResponseWriter, r *http.
 		if !CompressMessages(req, summarizer) && !truncateMessages(req) {
 			break
 		}
+		body = TranslateAnthropicRequest(req, store.GetAccountDefaultModel(r), systemDefault)
+		resp, err = h.connectNativeAnthropicStreamWithRetry(r, body, client)
+	}
+	// Byte-cap repair (upstream: "content length exceeded", 5 MiB): shrink
+	// progressively then retry — identical retries can never succeed.
+	for round := 0; err != nil && isBodyTooLargeError(err.Error()) && round < maxTruncationRounds; round++ {
+		if !shrinkForOversizedBody(req, summarizer) {
+			break
+		}
+		reqLog(r).Warn("native upstream rejected oversized body, shrinking and retrying (non-stream)", "round", round+1)
 		body = TranslateAnthropicRequest(req, store.GetAccountDefaultModel(r), systemDefault)
 		resp, err = h.connectNativeAnthropicStreamWithRetry(r, body, client)
 	}
